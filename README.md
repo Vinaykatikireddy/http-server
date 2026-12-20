@@ -1,71 +1,139 @@
-# simple_http_server
+# http-server
+
+**A zero-dependency, single-file Python HTTP file server with uploads.**
+
+`python -m http.server` can serve files for download — this one can receive them too.
+
+Turn any folder into a temporary file-sharing page with batch uploads, upload progress, a cancel button, optional authentication, opt-in deletion, and an upload-only drop box mode. No frameworks, no `pip install`, no cloud — just Python 3.9+ and one file.
+
+## Quick start
+
+```bash
+git clone https://github.com/vinaykatikireddy/http-server.git
+cd http-server
+python http_server.py 8000
+```
+
+Open <http://127.0.0.1:8000> in your browser.
+
+The port argument is optional and defaults to `8080`:
+
+```bash
+python http_server.py
+```
+
+Perfect for:
+
+- Sending files from your phone to your laptop or PC over your local network
+- Creating a temporary upload drop box on a trusted network
+- Quickly sharing a folder without configuring a full file server
+- Uploading or downloading files from a machine with only Python installed
 
 ## Features
 
-- ✔ simple
-- ✔ upload
-- ✔ batch upload
-- ✔ download
-- ✔ parent directory navigation
-- ✔ clean basic styling
-- ✔ upload-only mode
-- ✔ no-upload (download-only) mode
-- ✔ choose served directory
-- ✔ optional HTTP Basic authentication
-- ✔ optional file deletion
-- ✔ upload progress bar
-- ✔ cancel upload
-- ✔ Python 3.9+
-- ✔ Multi-threaded
+- **Single file, zero dependencies** — Python standard library only, Python 3.9+
+- **Uploads and batch uploads** — select one or multiple files from the browser
+- **Upload progress and cancel** — cancel large accidental uploads; partial files are cleaned up
+- **Works without JavaScript** — the upload form still submits normally; progress/cancel are progressive enhancements
+- **Upload-only drop mode** — show only the upload form and never list or serve existing files
+- **No-upload mode** — browse and download files only
+- **Choose the served directory** — serve any folder with `--directory`
+- **Optional HTTP Basic authentication** — protect every request with `--auth`
+- **Opt-in file deletion** — add a Delete button with confirmation via `--allow-delete`
+- **Upload size limit** — optionally cap upload requests with `--max-upload-size`
+- **Parent directory navigation** — browse nested folders with `../` links
+- **Clean basic interface** — simple responsive styling with no external assets
+- **Multi-threaded** — handles concurrent requests
 
-## Usage
+## Why not `python -m http.server`?
+
+| Feature | `python -m http.server` | http-server |
+| --- | --- | --- |
+| Download files | Yes | Yes |
+| Upload files | No | Yes |
+| Batch upload | No | Yes |
+| Upload progress + cancel | No | Yes |
+| Upload-only drop mode | No | Yes |
+| Optional Basic auth | No | Yes |
+| Delete files from the UI | No | Yes (opt-in) |
+| Custom directory | Yes | Yes |
+
+## Usage examples
 
 ```bash
-# get code
-$ git clone https://github.com/vinaykatikireddy/http-server.git
+# serve the current directory on port 8000
+python http_server.py 8000
 
-# enter directory
-$ cd http-server
-
-# run server
-$ python http_server.py 8000
-
-# serve a specific directory instead of the current one
-$ python http_server.py --directory /path/to/share 8000
+# serve a specific directory
+python http_server.py --directory /path/to/share 8000
 
 # require HTTP Basic authentication
-$ python http_server.py --auth user:password 8000
+python http_server.py --auth user:password 8000
 
 # allow deleting regular files from the listing
-$ python http_server.py --allow-delete 8000
+python http_server.py --allow-delete 8000
 
-# optionally limit upload requests to 1 GiB
-$ python http_server.py --max-upload-size 1024 8000
+# limit upload requests to 1 GiB
+python http_server.py --max-upload-size 1024 8000
 
 # show only the upload form and never list or serve existing files
-$ python http_server.py --upload-only 8000
+python http_server.py --upload-only 8000
 
 # disable uploads and only browse/download files
-$ python http_server.py --no-upload 8000
+python http_server.py --no-upload 8000
 
-# expose to another host in a trusted network
-$ python http_server.py --bind 0.0.0.0 8000
+# expose to another host on a trusted network
+python http_server.py --bind 0.0.0.0 8000
 ```
+
+## Options
+
+| Option | Description |
+| --- | --- |
+| `port` | Port to listen on (default: `8080`) |
+| `--bind`, `-b ADDRESS` | Bind address (default: `127.0.0.1`) |
+| `--directory`, `-dir PATH` | Directory to serve (default: current working directory) |
+| `--auth USER:PASSWORD` | Require HTTP Basic authentication on every request |
+| `--allow-delete`, `-d` | Allow deleting regular files from directory listings |
+| `--max-upload-size MIB` | Maximum upload request size in MiB (default: unlimited) |
+| `--upload-only`, `-u` | Show only the upload form; do not list or serve existing files |
+| `--no-upload`, `-n` | Remove the upload form and reject uploads with `405` |
+| `--version`, `-v` | Print the version and exit |
+
+`--upload-only` and `--no-upload` are mutually exclusive. `--allow-delete` cannot be combined with `--upload-only`.
+
+## Example workflow
+
+1. Start the server on your computer:
+
+   ```bash
+   python http_server.py 8000
+   ```
+
+2. Find your computer's local IP address (for example `192.168.1.20`).
+3. On your phone, open `http://192.168.1.20:8000/`.
+4. Select one or more files and upload them.
+5. Watch the progress bar, or hit **Cancel** if you picked the wrong file.
+
+For a one-way drop box, start with `--upload-only` so visitors can upload but cannot browse or download existing files.
 
 ## Security
 
-This server is intended for temporary file sharing in trusted environments. The default bind address is `127.0.0.1`; use `--bind 0.0.0.0` only when you explicitly want other hosts to connect.
+This server is intended for **temporary file sharing in trusted environments**. It is not a hardened public-internet service.
 
-Uploaded file names are sanitized, and upload/delete notifications and directory listings escape user-controlled text. Upload size is unlimited by default; use `--max-upload-size MIB` to set a limit when you need one in trusted environments.
+- The default bind address is `127.0.0.1`. Use `--bind 0.0.0.0` only when you explicitly want other hosts to connect.
+- Basic authentication is sent as plaintext unless the connection is encrypted. There is no built-in TLS, so use `--auth` only on trusted networks or behind an HTTPS reverse proxy.
+- Upload size is unlimited by default. Use `--max-upload-size MIB` when you need a limit.
+- Uploaded file names are sanitized, and directory names, file names, upload/delete notifications, and paths are HTML-escaped.
+- `--allow-delete` is opt-in, requires a random server-generated token, and only deletes regular non-symlink files inside the requested directory.
+- `--upload-only` hides listings and blocks downloads, but anyone who can reach the server can still upload files.
+- There is no rate limiting or built-in TLS.
 
-Use `--upload-only` (`-u`) to expose only the upload form: directory pages no longer list entries and existing files cannot be downloaded. Use `--no-upload` (`-n`) to disable uploads and only list/download files; POST requests receive `405 Method Not Allowed`. The two flags are mutually exclusive.
+## Requirements
 
-`--directory` (`-d`) serves an explicit directory instead of the current working directory. `--auth USER:PASSWORD` requires HTTP Basic authentication for every request. Basic authentication is sent as plaintext unless the connection is encrypted, so use it only on trusted networks or behind an HTTPS reverse proxy; there is no built-in TLS.
-
-`--allow-delete` adds a Delete button with a confirmation prompt for regular files in directory listings. Deletion requires a random server-generated token, rejects path traversal, directories, and symbolic links, and is unavailable with `--upload-only`.
-
-The upload form uses progressive-enhancement JavaScript to show upload progress and a Cancel button while an upload is running; cancelling aborts the request and the server removes any partial file. Without JavaScript it still submits as a normal multipart form. Upload and delete POSTs redirect back to the same directory page with a small success/failure notification banner instead of showing separate result pages.
+- Python 3.9 or newer
+- No third-party dependencies
 
 ## License
 
-[MIT](https://tldrlegal.com/license/mit-license)
+[MIT](LICENSE)
