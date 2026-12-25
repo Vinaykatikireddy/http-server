@@ -488,11 +488,23 @@ class ConnectionHandlingTests(unittest.TestCase):
 
 
 class UploadLimitTests(unittest.TestCase):
-    def test_upload_size_is_unlimited_by_default(self):
+    def test_default_upload_limit_is_five_gigabytes(self):
         handler = http_server.SimpleHTTPRequestHandler.__new__(
             http_server.SimpleHTTPRequestHandler
         )
-        handler.headers = {'content-length': str(1024 * 1024 * 1024 * 10)}
+        handler.max_upload_size = http_server.MAX_UPLOAD_SIZE
+
+        self.assertEqual(handler.max_upload_size, 5_000_000_000)
+        handler.headers = {'content-length': str(handler.max_upload_size)}
+        self.assertFalse(handler.is_upload_too_large())
+        handler.headers = {'content-length': str(handler.max_upload_size + 1)}
+        self.assertTrue(handler.is_upload_too_large())
+
+    def test_upload_limit_can_be_disabled_on_the_handler(self):
+        handler = http_server.SimpleHTTPRequestHandler.__new__(
+            http_server.SimpleHTTPRequestHandler
+        )
+        handler.headers = {'content-length': str(10 * 1024 * 1024 * 1024)}
         handler.max_upload_size = None
 
         self.assertFalse(handler.is_upload_too_large())

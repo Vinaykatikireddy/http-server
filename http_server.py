@@ -35,8 +35,8 @@ from multipart.exceptions import FormParserError, MultipartParseError
 from multipart.multipart import FormParser, parse_options_header
 
 BYTES_PER_MIB = 1024 * 1024
-DEFAULT_MAX_UPLOAD_SIZE_MIB = None
-MAX_UPLOAD_SIZE = None
+DEFAULT_MAX_UPLOAD_SIZE = 5_000_000_000
+MAX_UPLOAD_SIZE = DEFAULT_MAX_UPLOAD_SIZE
 SERVE_ROOT = None
 MAX_DELETE_BODY_SIZE = 64 * 1024
 DELETE_TOKEN = secrets.token_urlsafe(16)
@@ -423,7 +423,7 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.send_error(
                 413,
-                "Upload exceeds the %d MiB limit" % (self.max_upload_size // BYTES_PER_MIB),
+                "Upload exceeds the %d byte limit" % self.max_upload_size,
             )
             return
         r, info = self.deal_post_data()
@@ -927,7 +927,7 @@ def _argparse():
     parser.add_argument('--directory', '-dir', metavar='PATH', type=existing_directory, help='Directory to serve [default: current working directory]')
     parser.add_argument('--auth-user', metavar='USER', help='Require HTTP Basic authentication; password comes from HTTP_SERVER_PASSWORD or a prompt')
     parser.add_argument('--allow-delete', '-d', action='store_true', help='Allow deleting regular files from directory listings')
-    parser.add_argument('--max-upload-size', metavar='MIB', default=DEFAULT_MAX_UPLOAD_SIZE_MIB, type=positive_int, help='Maximum upload request size in MiB [default: unlimited]')
+    parser.add_argument('--max-upload-size', metavar='MIB', default=None, type=positive_int, help='Maximum upload request size in MiB [default: 5 GB]')
     parser.add_argument('--rate-limit', metavar='REQUESTS', type=positive_int, help='Maximum requests per client IP per minute [default: unlimited]')
     parser.add_argument('--tls-cert', metavar='PATH', help='TLS certificate file (requires --tls-key)')
     parser.add_argument('--tls-key', metavar='PATH', help='TLS private key file (requires --tls-cert)')
@@ -953,7 +953,7 @@ def main():
         raise SystemExit(str(error))
     server_address = (args.bind, args.port)
     if args.max_upload_size is None:
-        SimpleHTTPRequestHandler.max_upload_size = None
+        SimpleHTTPRequestHandler.max_upload_size = DEFAULT_MAX_UPLOAD_SIZE
     else:
         SimpleHTTPRequestHandler.max_upload_size = args.max_upload_size * BYTES_PER_MIB
     SimpleHTTPRequestHandler.upload_only = args.upload_only

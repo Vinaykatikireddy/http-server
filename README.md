@@ -41,7 +41,7 @@ Perfect for:
 - **Choose the served directory** — serve any folder with `--directory`
 - **Optional HTTP Basic authentication** — protect every request with `--auth-user`
 - **Opt-in file deletion** — add a Delete button with confirmation via `--allow-delete`
-- **Upload size limit** — optionally cap upload requests with `--max-upload-size`
+- **Upload size limit** — upload requests are capped at 5 GB by default; configure `--max-upload-size` to change the limit
 - **Parent directory navigation** — browse nested folders with `../` links
 - **Clean basic interface** — simple responsive styling with no external assets
 - **Multi-threaded** — handles concurrent requests
@@ -107,7 +107,7 @@ python http_server.py --rate-limit 120 8000
 | `HTTP_SERVER_USERNAME` | Optional username environment variable when `--auth-user` is omitted |
 | `HTTP_SERVER_PASSWORD` | Optional password environment variable; avoids prompting |
 | `--allow-delete`, `-d` | Allow deleting regular files from directory listings |
-| `--max-upload-size MIB` | Maximum upload request size in MiB (default: unlimited) |
+| `--max-upload-size MIB` | Maximum upload request size in MiB (default: 5 GB) |
 | `--rate-limit REQUESTS` | Maximum requests per client IP per minute (default: unlimited) |
 | `--tls-cert PATH` | TLS certificate file (must be used with `--tls-key`) |
 | `--tls-key PATH` | TLS private key file (must be used with `--tls-cert`) |
@@ -138,7 +138,7 @@ This server is intended for **temporary file sharing in trusted environments**. 
 
 - The default bind address is `127.0.0.1`. Use `--bind 0.0.0.0` only when you explicitly want other hosts to connect.
 - Basic authentication is sent as plaintext unless the connection is encrypted. Use `--tls-cert` and `--tls-key`, or an HTTPS reverse proxy, when authentication crosses an untrusted network.
-- Upload size is unlimited by default. Use `--max-upload-size MIB` when you need a limit.
+- Upload requests are limited to 5 GB by default. Use `--max-upload-size MIB` to set a different limit.
 - Uploaded file names are sanitized, and directory names, file names, upload/delete notifications, and paths are HTML-escaped.
 - `--allow-delete` is opt-in, requires a random server-generated token, and only deletes regular non-symlink files inside the requested directory.
 - `--upload-only` hides listings and blocks downloads, but anyone who can reach the server can still upload files.
