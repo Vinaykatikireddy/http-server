@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -171,6 +172,66 @@ class UploadParsingTests(unittest.TestCase):
         self.assertEqual(result[1], 'Unexpected end of data.')
         self.assertEqual(files, {})
 
+    def test_upload_does_not_read_beyond_content_length(self):
+        body = self.make_body(b'example.txt', b'payload')
+        old_cwd = os.getcwd()
+        temp_dir = tempfile.mkdtemp()
+        try:
+            os.chdir(temp_dir)
+            handler = DummyUploadHandler(body + b'next-request', content_length=len(body))
+
+            result = handler.deal_post_data()
+
+            self.assertTrue(result[0], result[1])
+            self.assertEqual(handler.rfile.read(), b'next-request')
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(temp_dir)
+
+    def test_malformed_multipart_without_closing_boundary_fails(self):
+        body = self.make_body(b'example.txt', b'payload', close=False)
+
+        result, files = self.run_upload(body)
+
+        self.assertFalse(result[0])
+        self.assertEqual(result[1], 'Malformed multipart body')
+        self.assertEqual(files, {})
+
+    def test_multipart_requires_a_boundary_parameter(self):
+        old_cwd = os.getcwd()
+        temp_dir = tempfile.mkdtemp()
+        try:
+            os.chdir(temp_dir)
+            handler = DummyUploadHandler(
+                self.make_body(b'example.txt', b'payload'),
+                content_type='multipart/form-data',
+            )
+
+            result = handler.deal_post_data()
+
+            self.assertFalse(result[0])
+            self.assertEqual(result[1], 'Upload boundary is missing')
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(temp_dir)
+
+    def test_disk_write_error_removes_partial_upload(self):
+        body = self.make_body(b'example.txt', b'payload')
+        old_cwd = os.getcwd()
+        temp_dir = tempfile.mkdtemp()
+        try:
+            os.chdir(temp_dir)
+            handler = DummyUploadHandler(body)
+            with patch.object(http_server.shutil, "copyfileobj", side_effect=OSError("disk full")):
+                result = handler.deal_post_data()
+
+            self.assertFalse(result[0])
+            self.assertIn("disk full", result[1])
+            self.assertEqual(os.listdir(temp_dir), [])
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(temp_dir)
+
     def test_upload_accepts_multiple_files(self):
         body = self.make_batch_body([
             (b'one.txt', b'one'),
@@ -298,19 +359,87 @@ class ArgumentParserTests(unittest.TestCase):
         finally:
             sys.argv = old_argv
 
-    def test_auth_option(self):
+    def test_auth_user_option(self):
         old_argv = sys.argv
-        sys.argv = ["http_server.py", "--auth", "user:pass"]
+        sys.argv = ["http_server.py", "--auth-user", "user"]
         try:
             args = http_server._argparse()
         finally:
             sys.argv = old_argv
-        self.assertEqual(args.auth, ("user", "pass"))
+        self.assertEqual(args.auth_user, "user")
 
-    def test_auth_option_rejects_invalid_values(self):
-        for value in ("user", "user:", ":pass", ":"):
+    def test_password_is_read_from_environment_or_prompt(self):
+        credentials = http_server.resolve_auth_credentials(
+            "alice",
+            environ={"HTTP_SERVER_PASSWORD": "secret"},
+        )
+        self.assertEqual(credentials, ("alice", "secret"))
+
+        credentials = http_server.resolve_auth_credentials(
+            "alice",
+            environ={},
+            prompt=lambda _: "prompted-secret",
+        )
+        self.assertEqual(credentials, ("alice", "prompted-secret"))
+
+    def test_password_environment_variable_requires_username(self):
+        with self.assertRaisesRegex(ValueError, "username"):
+            http_server.resolve_auth_credentials(
+                None,
+                environ={"HTTP_SERVER_PASSWORD": "secret"},
+            )
+
+    def test_password_option_is_not_accepted(self):
+        old_argv = sys.argv
+        sys.argv = ["http_server.py", "--auth", "user:password"]
+        try:
+            with self.assertRaises(SystemExit):
+                http_server._argparse()
+        finally:
+            sys.argv = old_argv
+
+    def test_port_must_be_between_1_and_65535(self):
+        for port in ("0", "65536", "-1"):
             old_argv = sys.argv
-            sys.argv = ["http_server.py", "--auth", value]
+            sys.argv = ["http_server.py", port]
+            try:
+                with self.assertRaises(SystemExit):
+                    http_server._argparse()
+            finally:
+                sys.argv = old_argv
+
+    def test_valid_boundary_ports(self):
+        for port in ("1", "65535"):
+            old_argv = sys.argv
+            sys.argv = ["http_server.py", port]
+            try:
+                self.assertEqual(http_server._argparse().port, int(port))
+            finally:
+                sys.argv = old_argv
+
+    def test_rate_limit_and_tls_options(self):
+        old_argv = sys.argv
+        sys.argv = [
+            "http_server.py",
+            "--rate-limit",
+            "20",
+            "--tls-cert",
+            "server.crt",
+            "--tls-key",
+            "server.key",
+        ]
+        try:
+            args = http_server._argparse()
+        finally:
+            sys.argv = old_argv
+        self.assertEqual(args.rate_limit, 20)
+        self.assertEqual(args.tls_cert, "server.crt")
+        self.assertEqual(args.tls_key, "server.key")
+
+    def test_tls_requires_certificate_and_key(self):
+        for option in ("--tls-cert", "--tls-key"):
+            old_argv = sys.argv
+            sys.argv = ["http_server.py", option, "server.pem"]
             try:
                 with self.assertRaises(SystemExit):
                     http_server._argparse()
@@ -388,6 +517,7 @@ class HTTPRequestTestCase(unittest.TestCase):
     no_upload = False
     allow_delete = False
     auth_credentials = None
+    rate_limit_per_minute = None
 
     def setUp(self):
         self.old_cwd = os.getcwd()
@@ -402,11 +532,14 @@ class HTTPRequestTestCase(unittest.TestCase):
         self.old_no_upload = handler_class.no_upload
         self.old_allow_delete = handler_class.allow_delete
         self.old_auth_credentials = handler_class.auth_credentials
+        self.old_rate_limit_per_minute = handler_class.rate_limit_per_minute
         self.old_delete_token = handler_class.delete_token
         handler_class.upload_only = self.upload_only
         handler_class.no_upload = self.no_upload
         handler_class.allow_delete = self.allow_delete
         handler_class.auth_credentials = self.auth_credentials
+        handler_class.rate_limit_per_minute = self.rate_limit_per_minute
+        handler_class._rate_limit_requests.clear()
         handler_class.delete_token = "test-delete-token"
 
         self.httpd = http_server.ThreadingHTTPServer(
@@ -426,6 +559,8 @@ class HTTPRequestTestCase(unittest.TestCase):
         handler_class.no_upload = self.old_no_upload
         handler_class.allow_delete = self.old_allow_delete
         handler_class.auth_credentials = self.old_auth_credentials
+        handler_class.rate_limit_per_minute = self.old_rate_limit_per_minute
+        handler_class._rate_limit_requests.clear()
         handler_class.delete_token = self.old_delete_token
         os.chdir(self.old_cwd)
         shutil.rmtree(self.temp_dir)
@@ -817,6 +952,64 @@ class DirectoryServingTests(HTTPRequestTestCase):
         finally:
             http_server.SERVE_ROOT = old_root
             shutil.rmtree(served_dir)
+
+    def test_symlink_to_outside_file_is_not_served(self):
+        outside_dir = tempfile.mkdtemp()
+        try:
+            with open(os.path.join(outside_dir, "private.txt"), "w", encoding="utf-8") as private:
+                private.write("private")
+            try:
+                os.symlink(os.path.join(outside_dir, "private.txt"), "outside-link.txt")
+            except (AttributeError, NotImplementedError, OSError):
+                self.skipTest("symbolic links are not available")
+
+            status, body = self.request("GET", "/outside-link.txt")
+
+            self.assertEqual(status, 404)
+            self.assertNotIn(b"private", body)
+        finally:
+            shutil.rmtree(outside_dir)
+
+    def test_symlink_directory_cannot_be_used_as_upload_target(self):
+        outside_dir = tempfile.mkdtemp()
+        try:
+            try:
+                os.symlink(outside_dir, "outside-dir", target_is_directory=True)
+            except (AttributeError, NotImplementedError, OSError):
+                self.skipTest("symbolic links are not available")
+
+            status, _ = self.post_file("/outside-dir/", "escaped.txt", b"outside")
+
+            self.assertEqual(status, 303)
+            self.assertFalse(os.path.exists(os.path.join(outside_dir, "escaped.txt")))
+        finally:
+            shutil.rmtree(outside_dir)
+
+    def test_upload_avoids_dangling_symlink(self):
+        try:
+            os.symlink("missing-target.txt", "dangling.txt")
+        except (AttributeError, NotImplementedError, OSError):
+            self.skipTest("symbolic links are not available")
+
+        status, headers, body = self.post_file_raw("/", "dangling.txt", b"upload")
+
+        self.assertEqual(status, 303)
+        self.assertEqual(body, b"")
+        self.assertTrue(os.path.islink("dangling.txt"))
+        with open("dangling.txt_", "rb") as uploaded:
+            self.assertEqual(uploaded.read(), b"upload")
+
+
+class RateLimitTests(HTTPRequestTestCase):
+    rate_limit_per_minute = 1
+
+    def test_requests_over_limit_receive_429(self):
+        status, _ = self.request("GET", "/")
+        self.assertEqual(status, 200)
+
+        status, _ = self.request("GET", "/secret.txt")
+
+        self.assertEqual(status, 429)
 
 
 class ConfiguredDirectoryServerTests(unittest.TestCase):

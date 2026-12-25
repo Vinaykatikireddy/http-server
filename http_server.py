@@ -13,6 +13,7 @@ __all__ = ["SimpleHTTPRequestHandler"]
 import argparse
 import base64
 import binascii
+import getpass
 import hmac
 import mimetypes
 import os
@@ -21,11 +22,17 @@ import re
 import secrets
 import shutil
 import signal
+import ssl
 import sys
+import threading
+import time
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from urllib.parse import parse_qs, quote, unquote, urlencode
+
+from multipart.exceptions import FormParserError, MultipartParseError
+from multipart.multipart import FormParser, parse_options_header
 
 BYTES_PER_MIB = 1024 * 1024
 DEFAULT_MAX_UPLOAD_SIZE_MIB = None
@@ -317,12 +324,39 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
     allow_delete = False
     auth_credentials = None
     delete_token = DELETE_TOKEN
+    rate_limit_per_minute = None
+    _rate_limit_requests = {}
+    _rate_limit_lock = threading.Lock()
 
     def handle(self):
         try:
             BaseHTTPRequestHandler.handle(self)
         except CONNECTION_ERRORS:
             self.close_connection = True
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self.rate_limit_per_minute is not None and self.is_rate_limited():
+            self.close_connection = True
+            self.send_error(429, "Request rate limit exceeded")
+            return False
+        return True
+
+    def is_rate_limited(self):
+        now = time.monotonic()
+        client = self.client_address[0]
+        with self._rate_limit_lock:
+            for address, timestamps in list(self._rate_limit_requests.items()):
+                while timestamps and timestamps[0] <= now - 60:
+                    timestamps.pop(0)
+                if not timestamps:
+                    del self._rate_limit_requests[address]
+            timestamps = self._rate_limit_requests.setdefault(client, [])
+            if len(timestamps) >= self.rate_limit_per_minute:
+                return True
+            timestamps.append(now)
+            return False
 
     def check_auth(self):
         if self.auth_credentials is None:
@@ -394,6 +428,8 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
             return
         r, info = self.deal_post_data()
         print(r, info, "by: ", self.client_address)
+        if not r:
+            self.close_connection = True
         self.send_notice_redirect(r, info)
 
     def send_notice_redirect(self, success, message):
@@ -442,7 +478,7 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
             self.send_notice_redirect(False, "Unsafe file name")
             return
         directory = translate_path(self.path)
-        if not os.path.isdir(directory):
+        if not is_path_within_root(directory) or not os.path.isdir(directory):
             self.send_notice_redirect(False, "Delete target is not a directory")
             return
         target = os.path.join(directory, filename)
@@ -472,142 +508,120 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
 
     def deal_post_data(self):
         content_type = self.headers.get("Content-Type", "")
-        match = re.search(r'boundary=([^;]+)', content_type)
-        if not match or "multipart/form-data" not in content_type.lower():
+        try:
+            media_type, options = parse_options_header(content_type)
+        except ValueError:
+            return False, "Invalid multipart Content-Type"
+        if media_type.lower() != b"multipart/form-data":
             return False, "Content-Type must be multipart/form-data"
-        boundary = match.group(1).strip().strip('"').encode('utf-8')
+        boundary = options.get(b"boundary")
         if not boundary:
-            return False, "Upload boundary is empty"
+            return False, "Upload boundary is missing"
         content_length = self.headers.get('content-length')
         if not content_length:
             return False, "Missing content-length header"
         try:
-            remain_bytes = int(content_length)
+            remaining = int(content_length)
         except ValueError:
             return False, "Invalid content-length header"
-        if remain_bytes < 0:
+        if remaining < 0:
             return False, "Invalid content-length header"
-        if self.max_upload_size is not None and remain_bytes > self.max_upload_size:
+        if self.max_upload_size is not None and remaining > self.max_upload_size:
             return False, "Upload exceeds the %d byte limit" % self.max_upload_size
-
-        remain_bytes_value = [remain_bytes]
-
-        def read_upload_line():
-            line = self.rfile.readline()
-            remain_bytes_value[0] -= len(line)
-            return line, len(line)
-
-        def boundary_state(line):
-            stripped = line.rstrip(b'\r\n')
-            delimiter = b'--' + boundary
-            if stripped == delimiter:
-                return "next"
-            if stripped == delimiter + b'--':
-                return "close"
-            return None
-
-        def read_part_headers():
-            headers = []
-            while True:
-                line, line_length = read_upload_line()
-                if not line:
-                    return None, line_length, "Unexpected end of multipart headers"
-                if line in (b'\r\n', b'\n'):
-                    return headers, line_length, None
-                headers.append(line.decode('utf-8', 'replace'))
-
-        def unique_upload_path(directory, filename):
-            target = os.path.join(directory, filename)
-            while os.path.exists(target):
-                target += "_"
-            return target
-
-        def remove_files(paths):
-            for file_path in paths:
-                try:
-                    os.remove(file_path)
-                except OSError:
-                    pass
-
-        def write_file_content(out):
-            pre_line = None
-            while True:
-                line, line_length = read_upload_line()
-                if not line:
-                    return None, line_length, "Unexpected end of data."
-                state = boundary_state(line)
-                if state:
-                    if pre_line is not None:
-                        pre_line = pre_line[0:-1]
-                        if pre_line.endswith(b'\r'):
-                            pre_line = pre_line[0:-1]
-                        out.write(pre_line)
-                    return state, line_length, None
-                if pre_line is not None:
-                    out.write(pre_line)
-                pre_line = line
-
-        line, _ = read_upload_line()
-        if not line or boundary_state(line) != "next":
-            return False, "Content NOT begin with boundary"
-
-        path = translate_path(self.path)
-        if not os.path.isdir(path):
+        directory = translate_path(self.path)
+        if not is_path_within_root(directory) or not os.path.isdir(directory):
             return False, "Upload target is not a directory"
 
-        uploaded_files = []
-        while remain_bytes_value[0] > 0:
-            part_headers, _, error = read_part_headers()
-            if error:
-                remove_files(uploaded_files)
-                return False, error
+        parsed_files = []
+        multipart_ended = [False]
 
-            header_text = "".join(part_headers)
-            fn = re.findall(r'Content-Disposition.*name="file"; filename="([^"]*)"', header_text)
-            if not fn:
-                remove_files(uploaded_files)
-                return False, "Can't find out file name..."
-            if fn[0] == "":
-                state, _, error = write_file_content(BytesIO())
-                if error:
-                    remove_files(uploaded_files)
-                    return False, error
-                if state == "close":
-                    break
-                continue
-            fn = sanitize_upload_filename(fn[0])
-            if not fn:
-                remove_files(uploaded_files)
-                return False, "Unsafe upload file name"
+        def collect_file(uploaded_file):
+            parsed_files.append(uploaded_file)
 
-            target_path = unique_upload_path(path, fn)
+        def on_end():
+            multipart_ended[0] = True
+
+        uploaded_paths = []
+        try:
+            parser = FormParser(
+                media_type.decode("ascii"),
+                None,
+                collect_file,
+                on_end=on_end,
+                boundary=boundary,
+                config={
+                    "MAX_BODY_SIZE": remaining,
+                    "MAX_MEMORY_FILE_SIZE": BYTES_PER_MIB,
+                    "UPLOAD_DELETE_TMP": True,
+                },
+            )
             try:
-                out = open(target_path, 'wb')
-            except IOError:
-                remove_files(uploaded_files)
-                return False, "Can't create file to write, do you have permission to write?"
+                while remaining:
+                    chunk = self.rfile.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        return False, "Unexpected end of data."
+                    parser.write(chunk)
+                    remaining -= len(chunk)
+                parser.finalize()
+            except (FormParserError, MultipartParseError, ValueError, OSError) as error:
+                self.close_connection = True
+                return False, "Invalid multipart data: %s" % error
+            if not multipart_ended[0]:
+                return False, "Malformed multipart body"
 
-            success = False
+            files_to_save = []
+            for uploaded_file in parsed_files:
+                if uploaded_file.field_name != b"file":
+                    return False, "Can't find out file name..."
+                if uploaded_file.file_name in (None, b""):
+                    continue
+                try:
+                    filename = uploaded_file.file_name.decode("utf-8")
+                except UnicodeDecodeError:
+                    return False, "Unsafe upload file name"
+                filename = sanitize_upload_filename(filename)
+                if not filename:
+                    return False, "Unsafe upload file name"
+                files_to_save.append((filename, uploaded_file))
+
+            if not files_to_save:
+                return False, "No files uploaded"
+
             try:
-                state, _, error = write_file_content(out)
-                if error:
-                    return False, error
-                success = True
-            finally:
-                out.close()
-                if not success:
-                    remove_files(uploaded_files + [target_path])
-            if not success:
-                return False, "Unexpected end of data."
-            uploaded_files.append(target_path)
-            if state == "close":
-                break
+                for filename, uploaded_file in files_to_save:
+                    target = os.path.join(directory, filename)
+                    while True:
+                        while os.path.lexists(target):
+                            target += "_"
+                        try:
+                            descriptor = os.open(
+                                target,
+                                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                                0o666,
+                            )
+                            break
+                        except FileExistsError:
+                            target += "_"
+                    uploaded_paths.append(target)
+                    with os.fdopen(descriptor, "wb") as output:
+                        uploaded_file.file_object.seek(0)
+                        shutil.copyfileobj(uploaded_file.file_object, output)
+            except OSError as error:
+                cleanup_errors = remove_uploaded_files(uploaded_paths)
+                message = "Can't write uploaded file: %s" % error
+                if cleanup_errors:
+                    message += "; could not remove partial file(s): %s" % ", ".join(cleanup_errors)
+                return False, message
 
-        if not uploaded_files:
-            return False, "No files uploaded"
-        if len(uploaded_files) == 1:
-            return True, "File '%s' upload success!" % os.path.basename(uploaded_files[0])
-        return True, "%d files upload success!" % len(uploaded_files)
+            if len(uploaded_paths) == 1:
+                return True, "File '%s' upload success!" % os.path.basename(uploaded_paths[0])
+            return True, "%d files upload success!" % len(uploaded_paths)
+        finally:
+            for uploaded_file in parsed_files:
+                try:
+                    uploaded_file.close()
+                except OSError as error:
+                    print("Could not clean up temporary upload: %s" % error)
 
     def send_head(self):
         """Common code for GET and HEAD commands.
@@ -618,6 +632,9 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
         None, in which case the caller has nothing further to do.
         """
         path = translate_path(self.path)
+        if not is_path_within_root(path):
+            self.send_error(404, "File not found")
+            return None
         if os.path.isdir(path):
             url_path = self.path.split("?", 1)[0].split("#", 1)[0]
             if not url_path.endswith('/'):
@@ -636,6 +653,9 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
                     break
             else:
                 return self.list_directory(path)
+            if not is_path_within_root(path):
+                self.send_error(404, "File not found")
+                return None
         elif self.upload_only:
             # Do not reveal or serve existing files in upload-only mode.
             self.send_error(404, "File not found")
@@ -785,14 +805,35 @@ def get_notice(path):
 def get_root_directory():
     """Return the directory being served."""
     if SERVE_ROOT:
-        return SERVE_ROOT
-    return os.getcwd()
+        return os.path.realpath(SERVE_ROOT)
+    return os.path.realpath(os.getcwd())
+
+
+def is_path_within_root(path):
+    """Return whether PATH resolves to the served directory or a child."""
+    root = os.path.normcase(os.path.realpath(get_root_directory()))
+    resolved = os.path.normcase(os.path.realpath(path))
+    try:
+        return os.path.commonpath((root, resolved)) == root
+    except ValueError:
+        return False
+
+
+def remove_uploaded_files(paths):
+    """Remove partial uploads and return any paths that could not be removed."""
+    failed = []
+    for path in paths:
+        try:
+            os.remove(path)
+        except OSError as error:
+            failed.append("%s (%s)" % (path, error))
+    return failed
 
 
 def is_root_directory(path):
     """Return True when PATH is the served root directory."""
-    return os.path.normcase(os.path.abspath(path)) == os.path.normcase(
-        os.path.abspath(get_root_directory())
+    return os.path.normcase(os.path.realpath(path)) == os.path.normcase(
+        os.path.realpath(get_root_directory())
     )
 
 
@@ -831,7 +872,7 @@ def translate_path(path):
         if word in (os.curdir, os.pardir):
             continue
         path = os.path.join(path, word)
-    return path
+    return os.path.realpath(path)
 
 
 def signal_handler(signal, frame):
@@ -848,6 +889,16 @@ def positive_int(value):
     return result
 
 
+def valid_port(value):
+    try:
+        result = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("%s is not an integer" % value)
+    if not 1 <= result <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return result
+
+
 def existing_directory(value):
     path = os.path.abspath(os.path.expanduser(value))
     if not os.path.isdir(path):
@@ -855,36 +906,51 @@ def existing_directory(value):
     return path
 
 
-def parse_auth(value):
-    if ":" not in value:
-        raise argparse.ArgumentTypeError("authentication must be USER:PASSWORD")
-    username, password = value.split(":", 1)
-    if not username or not password:
-        raise argparse.ArgumentTypeError("authentication must have a non-empty user and password")
+def resolve_auth_credentials(username, environ=None, prompt=getpass.getpass):
+    environ = os.environ if environ is None else environ
+    username = username or environ.get("HTTP_SERVER_USERNAME")
+    password = environ.get("HTTP_SERVER_PASSWORD")
+    if username is None and password is None:
+        return None
+    if not username:
+        raise ValueError("username is required when setting HTTP_SERVER_PASSWORD")
+    if password is None:
+        password = prompt("HTTP Basic authentication password: ")
+    if not password:
+        raise ValueError("authentication password must not be empty")
     return username, password
 
 
 def _argparse():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--bind', '-b', metavar='ADDRESS', default='127.0.0.1', help='Specify alternate bind address [default: 127.0.0.1]')
     parser.add_argument('--directory', '-dir', metavar='PATH', type=existing_directory, help='Directory to serve [default: current working directory]')
-    parser.add_argument('--auth', metavar='USER:PASSWORD', type=parse_auth, help='Require HTTP Basic authentication')
+    parser.add_argument('--auth-user', metavar='USER', help='Require HTTP Basic authentication; password comes from HTTP_SERVER_PASSWORD or a prompt')
     parser.add_argument('--allow-delete', '-d', action='store_true', help='Allow deleting regular files from directory listings')
     parser.add_argument('--max-upload-size', metavar='MIB', default=DEFAULT_MAX_UPLOAD_SIZE_MIB, type=positive_int, help='Maximum upload request size in MiB [default: unlimited]')
+    parser.add_argument('--rate-limit', metavar='REQUESTS', type=positive_int, help='Maximum requests per client IP per minute [default: unlimited]')
+    parser.add_argument('--tls-cert', metavar='PATH', help='TLS certificate file (requires --tls-key)')
+    parser.add_argument('--tls-key', metavar='PATH', help='TLS private key file (requires --tls-cert)')
     upload_modes = parser.add_mutually_exclusive_group()
     upload_modes.add_argument('--upload-only', '-u', action='store_true', help='Only show the upload form; do not list or serve existing files')
     upload_modes.add_argument('--no-upload', '-n', action='store_true', help='Disable uploads; only list and serve existing files')
     parser.add_argument('--version', '-v', action='version', version=__version__)
-    parser.add_argument('port', action='store', default=8080, type=int, nargs='?', help='Specify alternate port [default: 8000]')
+    parser.add_argument('port', action='store', default=8080, type=valid_port, nargs='?', help='Specify alternate port [default: 8080]')
     args = parser.parse_args()
     if args.upload_only and args.allow_delete:
         parser.error("--allow-delete cannot be used with --upload-only")
+    if bool(args.tls_cert) != bool(args.tls_key):
+        parser.error("--tls-cert and --tls-key must be used together")
     return args
 
 def main():
     global SERVE_ROOT
     args = _argparse()
     # print(args)
+    try:
+        auth_credentials = resolve_auth_credentials(args.auth_user)
+    except ValueError as error:
+        raise SystemExit(str(error))
     server_address = (args.bind, args.port)
     if args.max_upload_size is None:
         SimpleHTTPRequestHandler.max_upload_size = None
@@ -893,18 +959,28 @@ def main():
     SimpleHTTPRequestHandler.upload_only = args.upload_only
     SimpleHTTPRequestHandler.no_upload = args.no_upload
     SimpleHTTPRequestHandler.allow_delete = args.allow_delete
-    SimpleHTTPRequestHandler.auth_credentials = args.auth
+    SimpleHTTPRequestHandler.auth_credentials = auth_credentials
+    SimpleHTTPRequestHandler.rate_limit_per_minute = args.rate_limit
+    SimpleHTTPRequestHandler._rate_limit_requests.clear()
     if args.allow_delete:
         SimpleHTTPRequestHandler.delete_token = secrets.token_urlsafe(16)
     SERVE_ROOT = args.directory
+    context = None
+    if args.tls_cert and args.tls_key:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(args.tls_cert, args.tls_key)
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
     httpd = ThreadingHTTPServer(server_address, SimpleHTTPRequestHandler)
+    scheme = "http"
+    if context:
+        httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+        scheme = "https"
     server = httpd.socket.getsockname()
     print("server_version: " + SimpleHTTPRequestHandler.server_version + ", python_version: " + SimpleHTTPRequestHandler.sys_version)
     print("sys encoding: " + sys.getdefaultencoding())
     print("Serving directory: " + get_root_directory())
-    print("Serving http on: " + str(server[0]) + ", port: " + str(server[1]) + " ... (http://" + server[0] + ":" + str(server[1]) + "/)")
+    print("Serving " + scheme + " on: " + str(server[0]) + ", port: " + str(server[1]) + " ... (" + scheme + "://" + server[0] + ":" + str(server[1]) + "/)")
     httpd.serve_forever()
 
 if __name__ == '__main__':
